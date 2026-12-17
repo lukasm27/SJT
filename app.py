@@ -9,6 +9,9 @@ st.set_page_config(page_title="SJT Dual-Model Chat", layout="centered")
 gemini_client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
 groq_client = Groq(api_key=st.secrets["GROQ_API_KEY"])
 
+GEMINI_MODEL = "gemini-3.8-flash"
+GROQ_MODEL = "openai/gpt-oss-120b"
+
 st.title("SJT Debate Assistant")
 
 # Store context and chat history across questions
@@ -71,11 +74,11 @@ if uploaded_file is not None:
             [your reasoning and ranking]
             """
             gemini_res = gemini_client.models.generate_content(
-                model="gemini-2.5-flash",
+                model=GEMINI_MODEL,
                 contents=[image, gemini_prompt],
             ).text
 
-            # Step 2: Llama (Groq) independently answers + critiques Gemini using the transcription
+            # Step 2: Groq (GPT-OSS-120B) independently answers + critiques Gemini using the transcription
             groq_prompt = f"""
             Firm/Role Context: {st.session_state.firm_context}
             Previous Q&As for consistency:
@@ -87,8 +90,8 @@ if uploaded_file is not None:
             1. Give your own independent assessment of the question against the firm's values.
             2. Critique Model A's answer—point out where it might be over/under-indexing on risk, hierarchy, or commercial speed.
             """
-            llama_res = groq_client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+            groq_res = groq_client.chat.completions.create(
+                model=GROQ_MODEL,
                 messages=[{"role": "user", "content": groq_prompt}],
                 temperature=0.3,
             ).choices[0].message.content
@@ -97,14 +100,14 @@ if uploaded_file is not None:
             final_prompt = f"""
             Firm/Role Context: {st.session_state.firm_context}
             Question & Your Initial Answer: {gemini_res}
-            Model B's (Llama) Answer & Critique: {llama_res}
+            Model B's Answer & Critique: {groq_res}
 
             Act as a Senior HR Assessor. Synthesize the debate and output cleanly:
             1. **Key Debate Point** (1-2 sentences on where the models disagreed/adjusted).
             2. **Final Best Answer** (clear, decisive ranking or response tailored to the firm).
             """
             final_verdict = gemini_client.models.generate_content(
-                model="gemini-2.5-flash",
+                model=GEMINI_MODEL,
                 contents=final_prompt,
             ).text
 
@@ -124,12 +127,12 @@ elif text_input:
 
     with st.spinner("Models are debating..."):
         gemini_init = gemini_client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=GEMINI_MODEL,
             contents=f"Context: {st.session_state.firm_context}\nHistory: {past_context}\nQuestion: {text_input}\nAnswer concisely.",
         ).text
 
-        llama_crit = groq_client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+        groq_crit = groq_client.chat.completions.create(
+            model=GROQ_MODEL,
             messages=[{
                 "role": "user",
                 "content": f"Context: {st.session_state.firm_context}\nQuestion: {text_input}\nModel A said: {gemini_init}\nGive your view and critique Model A."
@@ -138,8 +141,8 @@ elif text_input:
         ).choices[0].message.content
 
         final_verdict = gemini_client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=f"Context: {st.session_state.firm_context}\nQuestion: {text_input}\nYour view: {gemini_init}\nLlama critique: {llama_crit}\nGive: 1. Key Debate Point, 2. Final Best Answer.",
+            model=GEMINI_MODEL,
+            contents=f"Context: {st.session_state.firm_context}\nQuestion: {text_input}\nYour view: {gemini_init}\nModel B critique: {groq_crit}\nGive: 1. Key Debate Point, 2. Final Best Answer.",
         ).text
 
     st.session_state.messages.append({"role": "assistant", "content": final_verdict})
