@@ -1,5 +1,7 @@
+import time
 import streamlit as st
 from google import genai
+from google.genai import errors
 from groq import Groq
 from PIL import Image
 
@@ -9,8 +11,24 @@ st.set_page_config(page_title="SJT Dual-Model Chat", layout="centered")
 gemini_client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
 groq_client = Groq(api_key=st.secrets["GROQ_API_KEY"])
 
-GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
 GROQ_MODEL = "openai/gpt-oss-120b"
+
+
+def call_gemini(contents):
+    last_err = None
+    for model_name in GEMINI_MODELS:
+        for attempt in range(2):
+            try:
+                return gemini_client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                ).text
+            except errors.ServerError as e:
+                last_err = e
+                time.sleep(1.5)
+    raise last_err
+
 
 st.title("SJT Debate Assistant")
 
@@ -73,10 +91,7 @@ if uploaded_file is not None:
             ANSWER:
             [your reasoning and ranking]
             """
-            gemini_res = gemini_client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=[image, gemini_prompt],
-            ).text
+            gemini_res = call_gemini([image, gemini_prompt])
 
             # Step 2: Groq (GPT-OSS-120B) independently answers + critiques Gemini using the transcription
             groq_prompt = f"""
@@ -106,10 +121,7 @@ if uploaded_file is not None:
             1. **Key Debate Point** (1-2 sentences on where the models disagreed/adjusted).
             2. **Final Best Answer** (clear, decisive ranking or response tailored to the firm).
             """
-            final_verdict = gemini_client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=final_prompt,
-            ).text
+            final_verdict = call_gemini(final_prompt)
 
         # Save to chat history
         st.session_state.messages.append({"role": "user", "content": "[Image Question Uploaded]"})
@@ -126,10 +138,9 @@ elif text_input:
         st.markdown(text_input)
 
     with st.spinner("Models are debating..."):
-        gemini_init = gemini_client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=f"Context: {st.session_state.firm_context}\nHistory: {past_context}\nQuestion: {text_input}\nAnswer concisely.",
-        ).text
+        gemini_init = call_gemini(
+            f"Context: {st.session_state.firm_context}\nHistory: {past_context}\nQuestion: {text_input}\nAnswer concisely."
+        )
 
         groq_crit = groq_client.chat.completions.create(
             model=GROQ_MODEL,
@@ -140,10 +151,9 @@ elif text_input:
             temperature=0.3,
         ).choices[0].message.content
 
-        final_verdict = gemini_client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=f"Context: {st.session_state.firm_context}\nQuestion: {text_input}\nYour view: {gemini_init}\nModel B critique: {groq_crit}\nGive: 1. Key Debate Point, 2. Final Best Answer.",
-        ).text
+        final_verdict = call_gemini(
+            f"Context: {st.session_state.firm_context}\nQuestion: {text_input}\nYour view: {gemini_init}\nModel B critique: {groq_crit}\nGive: 1. Key Debate Point, 2. Final Best Answer."
+        )
 
     st.session_state.messages.append({"role": "assistant", "content": final_verdict})
     with st.chat_message("assistant"):
