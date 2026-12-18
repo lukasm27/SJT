@@ -25,7 +25,6 @@ gemini_client = genai.Client(
 groq_client = Groq(api_key=st.secrets["GROQ_API_KEY"])
 openrouter_key = st.secrets.get("OPENROUTER_API_KEY", "")
 
-# Ordered by speed & separate serving pools (all free-tier multimodal on Gemini API)
 GEMINI_MODELS = [
     ("gemini-3.5-flash-lite", None),
     ("gemini-3.1-flash-lite", None),
@@ -35,6 +34,49 @@ GEMINI_MODELS = [
 ]
 OPENROUTER_VISION_MODEL = "nvidia/nemotron-3.5-super-vl:free"
 GROQ_MODEL = "openai/gpt-oss-120b"
+
+ROLE_PRESETS = {
+    "Commercial Law (Vac Scheme / Training Contract)": (
+        "Commercial law firm (vacation scheme / training contract; partner- and associate-led "
+        "deal and advisory teams). "
+        "Core behaviours rewarded: commercial awareness and client focus, taking ownership and "
+        "stepping up into stretch responsibilities with proportionate support/check-ins, "
+        "coachability and openness to feedback, collegiate teamwork across trainees, associates, "
+        "and partners, sound judgement on materiality (raising genuine legal, confidentiality, "
+        "conflict, or deadline risks promptly rather than stalling on routine uncertainty), "
+        "proactive expectation management, integrity, and attention to detail. "
+        "Do NOT default to bureaucratic, ask-permission-first hesitation or overly defensive risk-aversion."
+    ),
+    "Management Consulting (Ownership & Stretch)": (
+        "Management consulting / advisory (partner-led project teams). "
+        "Core behaviours rewarded: ownership, stepping up into ambiguity, courage under stretch "
+        "assignments, coachability (accepting challenge while asking for light guidance/check-ins), "
+        "collaboration, and client impact. "
+        "Do NOT assume a rigid, risk-averse, ask-permission-first hierarchy."
+    ),
+    "Investment Banking / Finance": (
+        "Investment banking / corporate finance internship. "
+        "Core behaviours rewarded: precision, accountability, commercial judgment, "
+        "protecting the client/firm on material risk, strong work ethic, and team execution."
+    ),
+    "Custom": "",
+}
+
+SJT_GUARDRAIL = (
+    "CRITICAL SJT RULE: Do NOT automatically treat 'ask for detailed expectations before committing' "
+    "or 'defer to hierarchy' as the safest #1 answer. Judge what the *specific role, firm values, and "
+    "section framing* actually reward. On stretch/autonomy scenarios, distinguish between: "
+    "(a) refusing or stalling until total certainty is guaranteed, "
+    "(b) stepping up with ownership and proportionate check-ins/support, and "
+    "(c) diving in blindly while ignoring material risks (e.g., confidentiality, conflicts, client harm, "
+    "or hard deadlines) or rejecting guidance."
+)
+
+
+def apply_preset():
+    selected = st.session_state.role_preset
+    if selected != "Custom":
+        st.session_state.firm_context = ROLE_PRESETS[selected]
 
 
 def call_openrouter(prompt, jpeg_bytes=None):
@@ -132,9 +174,9 @@ def stream_groq(prompt):
     stream = groq_client.chat.completions.create(
         model=GROQ_MODEL,
         messages=[{"role": "user", "content": prompt}],
-        reasoning_effort="low",
-        max_tokens=2048,
-        temperature=0.3,
+        reasoning_effort="medium",
+        max_tokens=4096,
+        temperature=0.25,
         stream=True,
         extra_body={"include_reasoning": False},
     )
@@ -160,20 +202,25 @@ def get_history():
 
 st.title("SJT Debate Assistant")
 
+if "role_preset" not in st.session_state:
+    st.session_state.role_preset = "Commercial Law (Vac Scheme / Training Contract)"
 if "firm_context" not in st.session_state:
-    st.session_state.firm_context = (
-        "General Investment Banking / Finance internship. "
-        "Key competencies: integrity, commercial awareness, ownership, teamwork, risk management."
-    )
+    st.session_state.firm_context = ROLE_PRESETS[st.session_state.role_preset]
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
 with st.sidebar:
     st.header("Assessment Context")
-    st.session_state.firm_context = st.text_area(
-        "Firm name, role & core values:",
-        value=st.session_state.firm_context,
-        height=150,
+    st.selectbox(
+        "Role archetype:",
+        options=list(ROLE_PRESETS.keys()),
+        key="role_preset",
+        on_change=apply_preset,
+    )
+    st.text_area(
+        "Firm name, exact core values & notes:",
+        key="firm_context",
+        height=170,
     )
     if st.button("Clear Chat History"):
         st.session_state.messages = []
@@ -210,11 +257,15 @@ if analyze_clicked:
 
     with st.status("Step 1/2: Reading image & Model A answering...", expanded=False) as status:
         gemini_prompt = (
-            f"Firm/Role Context: {st.session_state.firm_context}\n"
+            f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
             f"Recent Q&As:\n{past_context}\n\n"
-            "1. Transcribe the exact question and options briefly.\n"
-            "2. Give your independent ranking (Most to Least Effective if SJT) or concise best answer in under 80 words.\n"
-            "Format:\nQ: ...\nMODEL A: ..."
+            f"{SJT_GUARDRAIL}\n\n"
+            "From the image, extract clearly:\n"
+            "VALUE/COMPETENCY SIGNAL: (any section heading/intro framing + which core trait the scenario tests)\n"
+            "Q: (exact scenario wording)\n"
+            "OPTIONS (top to bottom, labeled A–E or all options shown verbatim, preserve qualifying words like "
+            "'before you commit', 'if manageable', 'ask for some support')\n"
+            "MODEL A: (your independent ranking from 1=most likely to last=least likely with 1 line of role-specific reasoning per option)"
         )
         try:
             step1_res, model_used = call_step1(gemini_prompt, jpeg_bytes, status)
@@ -225,13 +276,17 @@ if analyze_clicked:
         status.update(label=f"Step 2/2: {GROQ_MODEL} critiquing {model_used}...", state="running")
 
     groq_prompt = (
-        f"Firm/Role Context: {st.session_state.firm_context}\n"
+        f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
         f"Recent Q&As:\n{past_context}\n\n"
-        f"Question & Model A's take:\n{step1_res}\n\n"
-        "Independently evaluate the question against the firm's values, critique Model A "
-        "(risk vs. hierarchy vs. commercial speed), and output concisely:\n"
-        "1. **Key Debate Point** (1-2 sentences on where you agree/disagree with Model A)\n"
-        "2. **Final Best Answer** (clear, decisive ranking or response)"
+        f"{SJT_GUARDRAIL}\n\n"
+        f"Extracted Question & Model A's take:\n{step1_res}\n\n"
+        "Challenge Model A critically! Explicitly check if Model A over-rewarded hesitation/seeking "
+        "certainty before acting, or failed to distinguish 'owning a stretch with proportionate support' "
+        "from ignoring material risks or refusing to step up. Judge strictly against the stated "
+        "Firm/Role Context and the VALUE/COMPETENCY SIGNAL.\n\n"
+        "Output concisely:\n"
+        "1. **Key Debate Point** (1-2 sentences on where you disagree with/sharpen Model A for this role)\n"
+        "2. **Final Best Answer** (numbered from 1 onward with the exact option letter and short text, plus 1 concise sentence per rank)"
     )
     try:
         with st.chat_message("assistant"):
@@ -255,8 +310,11 @@ elif text_input:
 
     with st.status("Step 1/2: Model A answering...", expanded=False) as status:
         prompt_a = (
-            f"Context: {st.session_state.firm_context}\nHistory:\n{past_context}\n"
-            f"Question: {text_input}\nGive your independent answer/ranking concisely (under 80 words)."
+            f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
+            f"History:\n{past_context}\n\n"
+            f"{SJT_GUARDRAIL}\n\n"
+            f"Question/Follow-up: {text_input}\n"
+            "Give your independent role-tailored answer/ranking concisely."
         )
         try:
             step1_init, model_used = call_step1(prompt_a, None, status)
@@ -267,9 +325,13 @@ elif text_input:
         status.update(label=f"Step 2/2: {GROQ_MODEL} critiquing {model_used}...", state="running")
 
     groq_prompt = (
-        f"Context: {st.session_state.firm_context}\nHistory:\n{past_context}\n"
-        f"Question: {text_input}\nModel A said:\n{step1_init}\n\n"
-        "Critique Model A briefly against the firm's values and output concisely:\n"
+        f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
+        f"History:\n{past_context}\n\n"
+        f"{SJT_GUARDRAIL}\n\n"
+        f"Question/Follow-up: {text_input}\n"
+        f"Model A said:\n{step1_init}\n\n"
+        "Critique Model A specifically against the stated role/values (do not default to generic "
+        "risk-averse HR answers) and output concisely:\n"
         "1. **Key Debate Point** (1-2 sentences)\n"
         "2. **Final Best Answer**"
     )
