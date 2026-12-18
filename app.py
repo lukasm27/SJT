@@ -354,4 +354,43 @@ if triggered:
             "Critique Model A specifically against the stated role/values (do not default to generic "
             "risk-averse HR answers) and output concisely:\n"
             "1. **Key Debate Point** (1-2 sentences)\n"
-            "2. **Final Best Answer
+            "2. **Final Best Answer**"
+        )
+
+    caption_text = f"Models used: {model_used} → {GROQ_MODEL}"
+    try:
+        with st.chat_message("assistant"):
+            final_verdict = st.write_stream(stream_groq(groq_prompt)) or ""
+            st.caption(caption_text)
+    except Exception as e:
+        status.update(label="Step 2 failed", state="error", expanded=True)
+        st.error(f"Groq error ({type(e).__name__}): {e}")
+        st.stop()
+
+    status.update(label="Done", state="complete")
+
+    if has_images:
+        q_summary = step1_res.split("MODEL A:")[0].strip() if "MODEL A:" in step1_res else "[Image Question]"
+        history_user = f"{user_text}\n{q_summary}".strip() if user_text else q_summary
+    else:
+        history_user = user_text
+
+    st.session_state.messages.append(
+        {
+            "role": "user",
+            "content": user_text,
+            "history_text": history_user,
+            "images": jpeg_bytes_list,
+        }
+    )
+    st.session_state.messages.append(
+        {
+            "role": "assistant",
+            "content": final_verdict,
+            "caption": caption_text,
+        }
+    )
+
+    if cam_used:
+        st.session_state.cam_key += 1
+        st.rerun()
