@@ -79,13 +79,14 @@ def apply_preset():
         st.session_state.firm_context = ROLE_PRESETS[selected]
 
 
-def call_openrouter(prompt, jpeg_bytes=None):
-    if jpeg_bytes:
-        b64 = base64.b64encode(jpeg_bytes).decode("utf-8")
-        content = [
-            {"type": "text", "text": prompt},
-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-        ]
+def call_openrouter(prompt, jpeg_bytes_list=None):
+    if jpeg_bytes_list:
+        content = [{"type": "text", "text": prompt}]
+        for b in jpeg_bytes_list:
+            b64 = base64.b64encode(b).decode("utf-8")
+            content.append(
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+            )
     else:
         content = prompt
 
@@ -121,10 +122,11 @@ def call_openrouter(prompt, jpeg_bytes=None):
     return text
 
 
-def call_step1(prompt, jpeg_bytes=None, status=None):
+def call_step1(prompt, jpeg_bytes_list=None, status=None):
     contents = (
-        [types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"), prompt]
-        if jpeg_bytes
+        [types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in jpeg_bytes_list]
+        + [prompt]
+        if jpeg_bytes_list
         else prompt
     )
     failures = []
@@ -163,7 +165,7 @@ def call_step1(prompt, jpeg_bytes=None, status=None):
         if status:
             status.update(label="Google busy — trying OpenRouter fallback...", state="running")
         try:
-            return call_openrouter(prompt, jpeg_bytes), OPENROUTER_VISION_MODEL
+            return call_openrouter(prompt, jpeg_bytes_list), OPENROUTER_VISION_MODEL
         except Exception as e:
             failures.append(f"{OPENROUTER_VISION_MODEL}: {type(e).__name__}: {str(e)[:160]}")
 
@@ -190,12 +192,12 @@ def compress_image(file_obj, max_side=1280):
     img.thumbnail((max_side, max_side))
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=80)
-    return img, buf.getvalue()
+    return buf.getvalue()
 
 
 def get_history():
     return "\n".join(
-        f"{m['role'].upper()}: {m['content'][:500]}"
+        f"{m['role'].upper()}: {(m.get('history_text') or m['content'])[:500]}"
         for m in st.session_state.messages[-6:]
     ) or "None yet."
 
@@ -208,6 +210,8 @@ if "firm_context" not in st.session_state:
     st.session_state.firm_context = ROLE_PRESETS[st.session_state.role_preset]
 if "messages" not in st.session_state:
     st.session_state.messages = []
+if "cam_key" not in st.session_state:
+    st.session_state.cam_key = 0
 
 with st.sidebar:
     st.header("Assessment Context")
@@ -226,123 +230,128 @@ with st.sidebar:
         st.session_state.messages = []
         st.rerun()
 
+# Render chat history
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
+        for img_bytes in msg.get("images", []):
+            st.image(img_bytes, width=260)
+        if msg["content"]:
+            st.markdown(msg["content"])
+        if msg.get("caption"):
+            st.caption(msg["caption"])
 
-uploaded_file = st.file_uploader(
-    "Upload photo from gallery",
-    type="image",
-    accept_multiple_files=False,
+# Optional in-browser camera tucked into a collapsed expander
+with st.expander("In-browser camera (optional — attaches to your next send)", expanded=False):
+    cam_file = st.camera_input(
+        "Snap directly without leaving browser",
+        resolution="1080p",
+        key=f"cam_{st.session_state.cam_key}",
+    )
+    send_cam_only = False
+    if cam_file is not None:
+        st.caption("Camera photo attached. Type in the chat bar below to send together, or tap below.")
+        send_cam_only = st.button("Send camera photo only")
+
+# Unified chat bar: type text, attach image(s), or both in one submission
+submission = st.chat_input(
+    "Type a question/note, attach photo(s), or both...",
+    accept_file="multiple",
+    file_type="image",
 )
-camera_file = st.camera_input("Or snap directly (stays in browser)", resolution="1080p")
-active_file = camera_file or uploaded_file
 
-analyze_clicked = False
-if active_file is not None:
-    st.caption(f"Loaded: {active_file.name} ({active_file.size / 1024:.0f} KB, {active_file.type})")
-    analyze_clicked = st.button("Analyze Photo & Debate")
+user_text = ""
+all_files = []
+cam_used = False
+triggered = False
 
-text_input = st.chat_input("Or paste/type a question or follow-up...")
+if submission is not None:
+    user_text = (submission.text or "").strip()
+    attached = list(submission.files or [])
+    if cam_file is not None:
+        all_files.append(cam_file)
+        cam_used = True
+    all_files.extend(attached)
+    triggered = bool(user_text or all_files)
+elif send_cam_only and cam_file is not None:
+    all_files = [cam_file]
+    cam_used = True
+    triggered = True
 
-if analyze_clicked:
-    try:
-        display_img, jpeg_bytes = compress_image(active_file)
-    except Exception as e:
-        st.error(f"Could not read image: {type(e).__name__}: {e}")
-        st.stop()
+if triggered:
+    jpeg_bytes_list = []
+    for f in all_files:
+        try:
+            jpeg_bytes_list.append(compress_image(f))
+        except Exception as e:
+            st.error(f"Could not read {getattr(f, 'name', 'image')}: {type(e).__name__}: {e}")
+            st.stop()
 
-    st.image(display_img, caption="Uploaded Question", use_container_width=True)
+    with st.chat_message("user"):
+        for img_bytes in jpeg_bytes_list:
+            st.image(img_bytes, width=260)
+        if user_text:
+            st.markdown(user_text)
+
     past_context = get_history()
+    has_images = len(jpeg_bytes_list) > 0
 
-    with st.status("Step 1/2: Reading image & Model A answering...", expanded=False) as status:
-        gemini_prompt = (
+    with st.status("Step 1/2: Model A answering...", expanded=False) as status:
+        if has_images:
+            note_block = f"USER NOTE / QUESTION: {user_text}\n\n" if user_text else ""
+            prompt_a = (
+                f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
+                f"Recent Q&As:\n{past_context}\n\n"
+                f"{SJT_GUARDRAIL}\n\n"
+                f"{note_block}"
+                "From the attached image(s), extract clearly:\n"
+                "VALUE/COMPETENCY SIGNAL: (any section heading/intro framing + which core trait the scenario tests)\n"
+                "Q: (exact scenario wording)\n"
+                "OPTIONS (top to bottom, labeled A–E or all options shown verbatim, preserve qualifying words like "
+                "'before you commit', 'if manageable', 'ask for some support')\n"
+                "MODEL A: (your independent ranking from 1=most likely to last=least likely—or direct answer if the "
+                "user asked a specific question—with 1 line of role-specific reasoning per option)"
+            )
+        else:
+            prompt_a = (
+                f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
+                f"History:\n{past_context}\n\n"
+                f"{SJT_GUARDRAIL}\n\n"
+                f"Question/Follow-up: {user_text}\n"
+                "Give your independent role-tailored answer/ranking concisely."
+            )
+
+        try:
+            step1_res, model_used = call_step1(prompt_a, jpeg_bytes_list, status)
+        except Exception as e:
+            status.update(label="Step 1 failed", state="error", expanded=True)
+            st.error(str(e))
+            st.stop()
+        status.update(label=f"Step 2/2: {GROQ_MODEL} critiquing {model_used}...", state="running")
+
+    note_for_b = f"User note / question:\n{user_text}\n\n" if user_text else ""
+    if has_images:
+        groq_prompt = (
             f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
             f"Recent Q&As:\n{past_context}\n\n"
             f"{SJT_GUARDRAIL}\n\n"
-            "From the image, extract clearly:\n"
-            "VALUE/COMPETENCY SIGNAL: (any section heading/intro framing + which core trait the scenario tests)\n"
-            "Q: (exact scenario wording)\n"
-            "OPTIONS (top to bottom, labeled A–E or all options shown verbatim, preserve qualifying words like "
-            "'before you commit', 'if manageable', 'ask for some support')\n"
-            "MODEL A: (your independent ranking from 1=most likely to last=least likely with 1 line of role-specific reasoning per option)"
+            f"{note_for_b}"
+            f"Extracted Question & Model A's take:\n{step1_res}\n\n"
+            "Challenge Model A critically! Explicitly address any User note/question above, and check if "
+            "Model A over-rewarded hesitation/seeking certainty before acting or failed to distinguish "
+            "'owning a stretch with proportionate support' from ignoring material risks or refusing to step up. "
+            "Judge strictly against the stated Firm/Role Context and the VALUE/COMPETENCY SIGNAL.\n\n"
+            "Output concisely:\n"
+            "1. **Key Debate Point** (1-2 sentences on where you disagree with/sharpen Model A for this role)\n"
+            "2. **Final Best Answer** (numbered from 1 onward with the exact option letter and short text, plus 1 concise sentence per rank)"
         )
-        try:
-            step1_res, model_used = call_step1(gemini_prompt, jpeg_bytes, status)
-        except Exception as e:
-            status.update(label="Step 1 failed", state="error", expanded=True)
-            st.error(str(e))
-            st.stop()
-        status.update(label=f"Step 2/2: {GROQ_MODEL} critiquing {model_used}...", state="running")
-
-    groq_prompt = (
-        f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
-        f"Recent Q&As:\n{past_context}\n\n"
-        f"{SJT_GUARDRAIL}\n\n"
-        f"Extracted Question & Model A's take:\n{step1_res}\n\n"
-        "Challenge Model A critically! Explicitly check if Model A over-rewarded hesitation/seeking "
-        "certainty before acting, or failed to distinguish 'owning a stretch with proportionate support' "
-        "from ignoring material risks or refusing to step up. Judge strictly against the stated "
-        "Firm/Role Context and the VALUE/COMPETENCY SIGNAL.\n\n"
-        "Output concisely:\n"
-        "1. **Key Debate Point** (1-2 sentences on where you disagree with/sharpen Model A for this role)\n"
-        "2. **Final Best Answer** (numbered from 1 onward with the exact option letter and short text, plus 1 concise sentence per rank)"
-    )
-    try:
-        with st.chat_message("assistant"):
-            final_verdict = st.write_stream(stream_groq(groq_prompt)) or ""
-            st.caption(f"Models used: {model_used} → {GROQ_MODEL}")
-    except Exception as e:
-        status.update(label="Step 2 failed", state="error", expanded=True)
-        st.error(f"Groq error ({type(e).__name__}): {e}")
-        st.stop()
-
-    status.update(label="Done", state="complete")
-    q_summary = step1_res.split("MODEL A:")[0].strip() if "MODEL A:" in step1_res else "[Image Question]"
-    st.session_state.messages.append({"role": "user", "content": q_summary})
-    st.session_state.messages.append({"role": "assistant", "content": final_verdict})
-
-elif text_input:
-    past_context = get_history()
-    st.session_state.messages.append({"role": "user", "content": text_input})
-    with st.chat_message("user"):
-        st.markdown(text_input)
-
-    with st.status("Step 1/2: Model A answering...", expanded=False) as status:
-        prompt_a = (
+    else:
+        groq_prompt = (
             f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
             f"History:\n{past_context}\n\n"
             f"{SJT_GUARDRAIL}\n\n"
-            f"Question/Follow-up: {text_input}\n"
-            "Give your independent role-tailored answer/ranking concisely."
-        )
-        try:
-            step1_init, model_used = call_step1(prompt_a, None, status)
-        except Exception as e:
-            status.update(label="Step 1 failed", state="error", expanded=True)
-            st.error(str(e))
-            st.stop()
-        status.update(label=f"Step 2/2: {GROQ_MODEL} critiquing {model_used}...", state="running")
-
-    groq_prompt = (
-        f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
-        f"History:\n{past_context}\n\n"
-        f"{SJT_GUARDRAIL}\n\n"
-        f"Question/Follow-up: {text_input}\n"
-        f"Model A said:\n{step1_init}\n\n"
-        "Critique Model A specifically against the stated role/values (do not default to generic "
-        "risk-averse HR answers) and output concisely:\n"
-        "1. **Key Debate Point** (1-2 sentences)\n"
-        "2. **Final Best Answer**"
-    )
-    try:
-        with st.chat_message("assistant"):
-            final_verdict = st.write_stream(stream_groq(groq_prompt)) or ""
-            st.caption(f"Models used: {model_used} → {GROQ_MODEL}")
-    except Exception as e:
-        status.update(label="Step 2 failed", state="error", expanded=True)
-        st.error(f"Groq error ({type(e).__name__}): {e}")
-        st.stop()
-
-    status.update(label="Done", state="complete")
-    st.session_state.messages.append({"role": "assistant", "content": final_verdict})
+            f"Question/Follow-up: {user_text}\n"
+            f"Model A said:\n{step1_res}\n\n"
+            "Critique Model A specifically against the stated role/values (do not default to generic "
+            "risk-averse HR answers) and output concisely:\n"
+            "1. **Key Debate Point** (1-2 sentences)\n"
+            "2. **Final Best Answer
