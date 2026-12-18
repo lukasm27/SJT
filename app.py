@@ -37,39 +37,19 @@ GROQ_MODEL = "openai/gpt-oss-120b"
 
 ROLE_PRESETS = {
     "Commercial Law (Vac Scheme / Training Contract)": (
-        "Commercial law firm (vacation scheme / training contract; partner- and associate-led "
-        "deal and advisory teams). "
-        "Core behaviours rewarded: commercial awareness and client focus, taking ownership and "
-        "stepping up into stretch responsibilities with proportionate support/check-ins, "
-        "coachability and openness to feedback, collegiate teamwork across trainees, associates, "
-        "and partners, sound judgement on materiality (raising genuine legal, confidentiality, "
-        "conflict, or deadline risks promptly rather than stalling on routine uncertainty), "
-        "proactive expectation management, integrity, and attention to detail. "
-        "Do NOT default to bureaucratic, ask-permission-first hesitation or overly defensive risk-aversion."
+        "Role: Commercial law firm (vacation scheme / training contract)."
     ),
-    "Management Consulting (Ownership & Stretch)": (
-        "Management consulting / advisory (partner-led project teams). "
-        "Core behaviours rewarded: ownership, stepping up into ambiguity, courage under stretch "
-        "assignments, coachability (accepting challenge while asking for light guidance/check-ins), "
-        "collaboration, and client impact. "
-        "Do NOT assume a rigid, risk-averse, ask-permission-first hierarchy."
-    ),
+    "Management Consulting": "Role: Management consulting / advisory.",
     "Investment Banking / Finance": (
-        "Investment banking / corporate finance internship. "
-        "Core behaviours rewarded: precision, accountability, commercial judgment, "
-        "protecting the client/firm on material risk, strong work ethic, and team execution."
+        "Role: Investment banking / corporate finance internship."
     ),
     "Custom": "",
 }
 
-SJT_GUARDRAIL = (
-    "CRITICAL SJT RULE: Do NOT automatically treat 'ask for detailed expectations before committing' "
-    "or 'defer to hierarchy' as the safest #1 answer. Judge what the *specific role, firm values, and "
-    "section framing* actually reward. On stretch/autonomy scenarios, distinguish between: "
-    "(a) refusing or stalling until total certainty is guaranteed, "
-    "(b) stepping up with ownership and proportionate check-ins/support, and "
-    "(c) diving in blindly while ignoring material risks (e.g., confidentiality, conflicts, client harm, "
-    "or hard deadlines) or rejecting guidance."
+GROUNDING_RULE = (
+    "Only reference or quote firm values, behaviours, or expectations that are "
+    "explicitly written in Firm/Role Context or visible in the image(s). "
+    "Do not invent, assume, or quote unstated firm rules."
 )
 
 
@@ -85,7 +65,10 @@ def call_openrouter(prompt, jpeg_bytes_list=None):
         for b in jpeg_bytes_list:
             b64 = base64.b64encode(b).decode("utf-8")
             content.append(
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                }
             )
     else:
         content = prompt
@@ -149,7 +132,9 @@ def call_step1(prompt, jpeg_bytes_list=None, status=None):
             )
             text = resp.text
             if not text:
-                reason = getattr(getattr(resp, "prompt_feedback", None), "block_reason", None)
+                reason = getattr(
+                    getattr(resp, "prompt_feedback", None), "block_reason", None
+                )
                 if not reason and resp.candidates:
                     reason = resp.candidates[0].finish_reason
                 raise RuntimeError(f"empty response (reason: {reason})")
@@ -157,17 +142,25 @@ def call_step1(prompt, jpeg_bytes_list=None, status=None):
         except Exception as e:
             code = getattr(e, "code", None)
             if isinstance(e, errors.ClientError) and code in (401, 403):
-                raise RuntimeError(f"Gemini auth error ({code}) on {model_name}: {e}") from e
+                raise RuntimeError(
+                    f"Gemini auth error ({code}) on {model_name}: {e}"
+                ) from e
             msg = getattr(e, "message", str(e))
-            failures.append(f"{model_name}: {type(e).__name__} ({code}) {str(msg)[:160]}")
+            failures.append(
+                f"{model_name}: {type(e).__name__} ({code}) {str(msg)[:160]}"
+            )
 
     if openrouter_key:
         if status:
-            status.update(label="Google busy — trying OpenRouter fallback...", state="running")
+            status.update(
+                label="Google busy — trying OpenRouter fallback...", state="running"
+            )
         try:
             return call_openrouter(prompt, jpeg_bytes_list), OPENROUTER_VISION_MODEL
         except Exception as e:
-            failures.append(f"{OPENROUTER_VISION_MODEL}: {type(e).__name__}: {str(e)[:160]}")
+            failures.append(
+                f"{OPENROUTER_VISION_MODEL}: {type(e).__name__}: {str(e)[:160]}"
+            )
 
     raise RuntimeError("All Step 1 models failed:\n- " + "\n- ".join(failures))
 
@@ -188,7 +181,9 @@ def stream_groq(prompt):
 
 
 def compress_image(file_obj, max_side=1280):
-    img = ImageOps.exif_transpose(Image.open(io.BytesIO(file_obj.getvalue()))).convert("RGB")
+    img = ImageOps.exif_transpose(
+        Image.open(io.BytesIO(file_obj.getvalue()))
+    ).convert("RGB")
     img.thumbnail((max_side, max_side))
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=80)
@@ -196,10 +191,13 @@ def compress_image(file_obj, max_side=1280):
 
 
 def get_history():
-    return "\n".join(
-        f"{m['role'].upper()}: {(m.get('history_text') or m['content'])[:500]}"
-        for m in st.session_state.messages[-6:]
-    ) or "None yet."
+    return (
+        "\n".join(
+            f"{m['role'].upper()}: {(m.get('history_text') or m['content'])[:500]}"
+            for m in st.session_state.messages[-6:]
+        )
+        or "None yet."
+    )
 
 
 st.title("SJT Debate Assistant")
@@ -216,15 +214,16 @@ if "cam_key" not in st.session_state:
 with st.sidebar:
     st.header("Assessment Context")
     st.selectbox(
-        "Role archetype:",
+        "Role preset:",
         options=list(ROLE_PRESETS.keys()),
         key="role_preset",
         on_change=apply_preset,
     )
     st.text_area(
-        "Firm name, exact core values & notes:",
+        "Firm name, exact published values & notes:",
         key="firm_context",
         height=170,
+        placeholder="Paste the firm's actual values or competency framework here...",
     )
     if st.button("Clear Chat History"):
         st.session_state.messages = []
@@ -241,7 +240,9 @@ for msg in st.session_state.messages:
             st.caption(msg["caption"])
 
 # Optional in-browser camera tucked into a collapsed expander
-with st.expander("In-browser camera (optional — attaches to your next send)", expanded=False):
+with st.expander(
+    "In-browser camera (optional — attaches to your next send)", expanded=False
+):
     cam_file = st.camera_input(
         "Snap directly without leaving browser",
         resolution="1080p",
@@ -249,7 +250,9 @@ with st.expander("In-browser camera (optional — attaches to your next send)", 
     )
     send_cam_only = False
     if cam_file is not None:
-        st.caption("Camera photo attached. Type in the chat bar below to send together, or tap below.")
+        st.caption(
+            "Camera photo attached. Type in the chat bar below to send together, or tap below."
+        )
         send_cam_only = st.button("Send camera photo only")
 
 # Unified chat bar: type text, attach image(s), or both in one submission
@@ -283,7 +286,9 @@ if triggered:
         try:
             jpeg_bytes_list.append(compress_image(f))
         except Exception as e:
-            st.error(f"Could not read {getattr(f, 'name', 'image')}: {type(e).__name__}: {e}")
+            st.error(
+                f"Could not read {getattr(f, 'name', 'image')}: {type(e).__name__}: {e}"
+            )
             st.stop()
 
     with st.chat_message("user"):
@@ -301,23 +306,23 @@ if triggered:
             prompt_a = (
                 f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
                 f"Recent Q&As:\n{past_context}\n\n"
-                f"{SJT_GUARDRAIL}\n\n"
+                f"{GROUNDING_RULE}\n\n"
                 f"{note_block}"
                 "From the attached image(s), extract clearly:\n"
-                "VALUE/COMPETENCY SIGNAL: (any section heading/intro framing + which core trait the scenario tests)\n"
+                "CONTEXT/HEADING: (any section heading, firm name, or intro framing shown)\n"
                 "Q: (exact scenario wording)\n"
-                "OPTIONS (top to bottom, labeled A–E or all options shown verbatim, preserve qualifying words like "
-                "'before you commit', 'if manageable', 'ask for some support')\n"
-                "MODEL A: (your independent ranking from 1=most likely to last=least likely—or direct answer if the "
-                "user asked a specific question—with 1 line of role-specific reasoning per option)"
+                "OPTIONS: (verbatim, top to bottom, labeled A–E or matching the labels shown)\n"
+                "MODEL A: (your independent ranking from 1=most likely to last=least likely if "
+                "it's a ranking SJT—or a direct answer if it's another question type—with 1 brief "
+                "line of reasoning per item)"
             )
         else:
             prompt_a = (
                 f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
                 f"History:\n{past_context}\n\n"
-                f"{SJT_GUARDRAIL}\n\n"
+                f"{GROUNDING_RULE}\n\n"
                 f"Question/Follow-up: {user_text}\n"
-                "Give your independent role-tailored answer/ranking concisely."
+                "Give your independent answer or ranking concisely."
             )
 
         try:
@@ -326,33 +331,37 @@ if triggered:
             status.update(label="Step 1 failed", state="error", expanded=True)
             st.error(str(e))
             st.stop()
-        status.update(label=f"Step 2/2: {GROQ_MODEL} critiquing {model_used}...", state="running")
+        status.update(
+            label=f"Step 2/2: {GROQ_MODEL} critiquing {model_used}...",
+            state="running",
+        )
 
     note_for_b = f"User note / question:\n{user_text}\n\n" if user_text else ""
     if has_images:
         groq_prompt = (
             f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
             f"Recent Q&As:\n{past_context}\n\n"
-            f"{SJT_GUARDRAIL}\n\n"
+            f"{GROUNDING_RULE}\n\n"
             f"{note_for_b}"
             f"Extracted Question & Model A's take:\n{step1_res}\n\n"
-            "Challenge Model A critically! Explicitly address any User note/question above, and check if "
-            "Model A over-rewarded hesitation/seeking certainty before acting or failed to distinguish "
-            "'owning a stretch with proportionate support' from ignoring material risks or refusing to step up. "
-            "Judge strictly against the stated Firm/Role Context and the VALUE/COMPETENCY SIGNAL.\n\n"
+            "Independently evaluate the scenario against the stated role, any firm values "
+            "explicitly provided above, and any user note. Critique Model A directly—identify "
+            "where you agree, disagree, or would adjust the ranking or answer.\n\n"
             "Output concisely:\n"
-            "1. **Key Debate Point** (1-2 sentences on where you disagree with/sharpen Model A for this role)\n"
-            "2. **Final Best Answer** (numbered from 1 onward with the exact option letter and short text, plus 1 concise sentence per rank)"
+            "1. **Key Debate Point** (1-2 sentences on where you agree/disagree with Model A)\n"
+            "2. **Final Best Answer** (ranked 1 to last with exact option letter, short text, "
+            "and 1 concise sentence per rank—or a direct answer if not a ranking question)"
         )
     else:
         groq_prompt = (
             f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
             f"History:\n{past_context}\n\n"
-            f"{SJT_GUARDRAIL}\n\n"
+            f"{GROUNDING_RULE}\n\n"
             f"Question/Follow-up: {user_text}\n"
             f"Model A said:\n{step1_res}\n\n"
-            "Critique Model A specifically against the stated role/values (do not default to generic "
-            "risk-averse HR answers) and output concisely:\n"
+            "Independently evaluate the question and critique Model A against the stated role "
+            "and any firm values explicitly provided above.\n\n"
+            "Output concisely:\n"
             "1. **Key Debate Point** (1-2 sentences)\n"
             "2. **Final Best Answer**"
         )
@@ -370,7 +379,11 @@ if triggered:
     status.update(label="Done", state="complete")
 
     if has_images:
-        q_summary = step1_res.split("MODEL A:")[0].strip() if "MODEL A:" in step1_res else "[Image Question]"
+        q_summary = (
+            step1_res.split("MODEL A:")[0].strip()
+            if "MODEL A:" in step1_res
+            else "[Image Question]"
+        )
         history_user = f"{user_text}\n{q_summary}".strip() if user_text else q_summary
     else:
         history_user = user_text
