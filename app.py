@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import re
 import urllib.error
 import urllib.request
 import streamlit as st
@@ -17,19 +18,20 @@ except ImportError:
 
 st.set_page_config(page_title="SJT Dual-Model Chat", layout="centered")
 
-# 15,000 ms (15s) per-model timeout so stalled requests fail over quickly
+# 20,000 ms (20s) per-model timeout so stalled endpoints fail over promptly
 gemini_client = genai.Client(
     api_key=st.secrets["GEMINI_API_KEY"],
-    http_options=types.HttpOptions(timeout=15000),
+    http_options=types.HttpOptions(timeout=20000),
 )
 groq_client = Groq(api_key=st.secrets["GROQ_API_KEY"])
 openrouter_key = st.secrets.get("OPENROUTER_API_KEY", "")
 
 GEMINI_MODELS = [
+    ("gemini-4-hydrogen", "low"),
+    ("gemini-3.8-flash", "low"),
+    ("gemini-3.6-flash", "minimal"),
     ("gemini-3.5-flash-lite", None),
     ("gemini-3.1-flash-lite", None),
-    ("gemini-3.6-flash", "minimal"),
-    ("gemini-3.8-flash", "low"),
     ("gemma-4-26b-a4b-it", None),
 ]
 OPENROUTER_VISION_MODEL = "nvidia/nemotron-3.5-super-vl:free"
@@ -47,9 +49,14 @@ ROLE_PRESETS = {
 }
 
 GROUNDING_RULE = (
-    "Only reference or quote firm values, behaviours, or expectations that are "
-    "explicitly written in Firm/Role Context or visible in the image(s). "
-    "Do not invent, assume, or quote unstated firm rules."
+    "1. Do NOT invent, fabricate, or put quotes around specific firm-branded slogans, "
+    "policies, or named values unless they appear in Firm/Role Context or the image(s).\n"
+    "2. DO evaluate answers using normal, realistic expectations for the stated role and "
+    "sector. Do NOT penalize a strong answer merely because the user did not paste a values list.\n"
+    "3. First identify the question type: (a) Preference / Strengths Ranking ('I prefer…', "
+    "'I want…', 'most like me'), or (b) Situational Judgement ('What do you do?'). "
+    "On preference/strengths rankings, do NOT mechanically favour hedged middle-ground statements "
+    "that cap appetite for challenge or growth over clear positive alignment with the role."
 )
 
 
@@ -77,7 +84,7 @@ def call_openrouter(prompt, jpeg_bytes_list=None):
         {
             "model": OPENROUTER_VISION_MODEL,
             "messages": [{"role": "user", "content": content}],
-            "max_tokens": 1024,
+            "max_tokens": 1200,
         }
     ).encode("utf-8")
 
@@ -105,7 +112,15 @@ def call_openrouter(prompt, jpeg_bytes_list=None):
     return text
 
 
-def call_step1(prompt, jpeg_bytes_list=None, status=None):
+def _gemini_config(level):
+    if not level:
+        return None
+    return types.GenerateContentConfig(
+        thinking_config=types.ThinkingConfig(thinking_level=level)
+    )
+
+
+def call_primary(prompt, jpeg_bytes_list=None, status=None, label_prefix="Step 1/3"):
     contents = (
         [types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in jpeg_bytes_list]
         + [prompt]
@@ -116,19 +131,14 @@ def call_step1(prompt, jpeg_bytes_list=None, status=None):
 
     for model_name, level in GEMINI_MODELS:
         if status:
-            status.update(label=f"Step 1/2: Trying {model_name}...", state="running")
-        cfg = (
-            types.GenerateContentConfig(
-                thinking_config=types.ThinkingConfig(thinking_level=level)
+            status.update(
+                label=f"{label_prefix}: Trying {model_name}...", state="running"
             )
-            if level
-            else None
-        )
         try:
             resp = gemini_client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config=cfg,
+                config=_gemini_config(level),
             )
             text = resp.text
             if not text:
@@ -162,22 +172,71 @@ def call_step1(prompt, jpeg_bytes_list=None, status=None):
                 f"{OPENROUTER_VISION_MODEL}: {type(e).__name__}: {str(e)[:160]}"
             )
 
-    raise RuntimeError("All Step 1 models failed:\n- " + "\n- ".join(failures))
+    raise RuntimeError("All primary models failed:\n- " + "\n- ".join(failures))
 
 
-def stream_groq(prompt):
-    stream = groq_client.chat.completions.create(
+def stream_synthesis(prompt, used_model_holder):
+    failures = []
+    for model_name, level in GEMINI_MODELS:
+        emitted = False
+        try:
+            stream = gemini_client.models.generate_content_stream(
+                model=model_name,
+                contents=prompt,
+                config=_gemini_config(level),
+            )
+            for chunk in stream:
+                txt = getattr(chunk, "text", None)
+                if txt:
+                    if not emitted:
+                        used_model_holder["synth"] = model_name
+                        emitted = True
+                    yield txt
+            if emitted:
+                return
+            failures.append(f"{model_name}: empty stream")
+        except Exception as e:
+            if emitted:
+                raise
+            code = getattr(e, "code", None)
+            if isinstance(e, errors.ClientError) and code in (401, 403):
+                raise RuntimeError(
+                    f"Gemini auth error ({code}) on {model_name}: {e}"
+                ) from e
+            failures.append(f"{model_name}: {type(e).__name__} ({code})")
+
+    if openrouter_key:
+        used_model_holder["synth"] = OPENROUTER_VISION_MODEL
+        yield call_openrouter(prompt)
+        return
+
+    raise RuntimeError("Synthesis failed:\n- " + "\n- ".join(failures))
+
+
+def call_groq_blind(prompt):
+    resp = groq_client.chat.completions.create(
         model=GROQ_MODEL,
         messages=[{"role": "user", "content": prompt}],
-        reasoning_effort="medium",
-        max_tokens=4096,
-        temperature=0.25,
-        stream=True,
+        reasoning_effort="low",
+        max_tokens=2048,
+        temperature=0.2,
+        stream=False,
         extra_body={"include_reasoning": False},
     )
-    for chunk in stream:
-        if chunk.choices and chunk.choices[0].delta.content:
-            yield chunk.choices[0].delta.content
+    text = (resp.choices[0].message.content or "").strip()
+    if not text:
+        raise RuntimeError("Groq returned empty content")
+    return text
+
+
+def parse_step1(raw):
+    parts = re.split(r"=+\s*MODEL[_\s]*A\s*=+", raw, maxsplit=1, flags=re.IGNORECASE)
+    if len(parts) == 2:
+        q_block = re.sub(
+            r"^=+\s*QUESTION\s*=+", "", parts[0].strip(), flags=re.IGNORECASE
+        ).strip()
+        return q_block, parts[1].strip()
+    return raw.strip(), raw.strip()
 
 
 def compress_image(file_obj, max_side=1280):
@@ -236,6 +295,12 @@ for msg in st.session_state.messages:
             st.image(img_bytes, width=260)
         if msg["content"]:
             st.markdown(msg["content"])
+        if msg.get("model_a") or msg.get("model_b"):
+            with st.expander("See both independent model rankings", expanded=False):
+                if msg.get("model_a"):
+                    st.markdown(f"**Model A ({msg.get('model_a_name', 'Gemini')}):**\n\n{msg['model_a']}")
+                if msg.get("model_b"):
+                    st.markdown(f"**Model B ({GROQ_MODEL}):**\n\n{msg['model_b']}")
         if msg.get("caption"):
             st.caption(msg["caption"])
 
@@ -299,94 +364,116 @@ if triggered:
 
     past_context = get_history()
     has_images = len(jpeg_bytes_list) > 0
+    note_block = f"USER NOTE / QUESTION: {user_text}\n\n" if user_text else ""
 
-    with st.status("Step 1/2: Model A answering...", expanded=False) as status:
+    with st.status("Step 1/3: Reading & Model A answering...", expanded=False) as status:
         if has_images:
-            note_block = f"USER NOTE / QUESTION: {user_text}\n\n" if user_text else ""
             prompt_a = (
                 f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
                 f"Recent Q&As:\n{past_context}\n\n"
-                f"{GROUNDING_RULE}\n\n"
+                f"Rules:\n{GROUNDING_RULE}\n\n"
                 f"{note_block}"
-                "From the attached image(s), extract clearly:\n"
-                "CONTEXT/HEADING: (any section heading, firm name, or intro framing shown)\n"
-                "Q: (exact scenario wording)\n"
-                "OPTIONS: (verbatim, top to bottom, labeled A–E or matching the labels shown)\n"
-                "MODEL A: (your independent ranking from 1=most likely to last=least likely if "
-                "it's a ranking SJT—or a direct answer if it's another question type—with 1 brief "
-                "line of reasoning per item)"
+                "Extract the exact question from the image(s) and give your independent answer "
+                "using these EXACT markers:\n"
+                "===QUESTION===\n"
+                "TYPE: [Preference/Strengths Ranking OR Situational Judgement]\n"
+                "CONTEXT/HEADING: (firm name, section heading, or framing shown)\n"
+                "Q: (exact scenario or prompt wording)\n"
+                "OPTIONS:\n(verbatim, top to bottom, labeled A–E or matching labels shown)\n"
+                "===MODEL_A===\n"
+                "(your independent ranking 1=most likely/best to last=least likely—or direct "
+                "answer if not a ranking question—with 1 short line of reasoning per item)"
             )
         else:
             prompt_a = (
                 f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
                 f"History:\n{past_context}\n\n"
-                f"{GROUNDING_RULE}\n\n"
+                f"Rules:\n{GROUNDING_RULE}\n\n"
                 f"Question/Follow-up: {user_text}\n"
                 "Give your independent answer or ranking concisely."
             )
 
         try:
-            step1_res, model_used = call_step1(prompt_a, jpeg_bytes_list, status)
+            raw_a, model_a_name = call_primary(
+                prompt_a, jpeg_bytes_list, status, label_prefix="Step 1/3"
+            )
         except Exception as e:
             status.update(label="Step 1 failed", state="error", expanded=True)
             st.error(str(e))
             st.stop()
+
+        if has_images:
+            question_block, model_a_answer = parse_step1(raw_a)
+        else:
+            question_block, model_a_answer = user_text, raw_a.strip()
+
+        # Step 2: Model B answers BLIND (does NOT see Model A's answer)
         status.update(
-            label=f"Step 2/2: {GROQ_MODEL} critiquing {model_used}...",
+            label=f"Step 2/3: {GROQ_MODEL} answering independently (blind)...",
             state="running",
         )
-
-    note_for_b = f"User note / question:\n{user_text}\n\n" if user_text else ""
-    if has_images:
-        groq_prompt = (
+        prompt_b = (
             f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
             f"Recent Q&As:\n{past_context}\n\n"
-            f"{GROUNDING_RULE}\n\n"
-            f"{note_for_b}"
-            f"Extracted Question & Model A's take:\n{step1_res}\n\n"
-            "Independently evaluate the scenario against the stated role, any firm values "
-            "explicitly provided above, and any user note. Critique Model A directly—identify "
-            "where you agree, disagree, or would adjust the ranking or answer.\n\n"
-            "Output concisely:\n"
-            "1. **Key Debate Point** (1-2 sentences on where you agree/disagree with Model A)\n"
-            "2. **Final Best Answer** (ranked 1 to last with exact option letter, short text, "
-            "and 1 concise sentence per rank—or a direct answer if not a ranking question)"
+            f"Rules:\n{GROUNDING_RULE}\n\n"
+            f"{note_block}"
+            f"Question:\n{question_block}\n\n"
+            "Give your OWN independent ranking (1=most likely/best to last=least likely, "
+            "or direct answer if not a ranking question) with 1 concise line of reasoning per item."
         )
-    else:
-        groq_prompt = (
-            f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
-            f"History:\n{past_context}\n\n"
-            f"{GROUNDING_RULE}\n\n"
-            f"Question/Follow-up: {user_text}\n"
-            f"Model A said:\n{step1_res}\n\n"
-            "Independently evaluate the question and critique Model A against the stated role "
-            "and any firm values explicitly provided above.\n\n"
-            "Output concisely:\n"
-            "1. **Key Debate Point** (1-2 sentences)\n"
-            "2. **Final Best Answer**"
+        model_b_answer = ""
+        try:
+            model_b_answer = call_groq_blind(prompt_b)
+        except Exception as e:
+            model_b_answer = f"(Model B unavailable: {type(e).__name__}: {str(e)[:140]})"
+
+        status.update(
+            label="Step 3/3: Comparing both independent answers...", state="running"
         )
 
-    caption_text = f"Models used: {model_used} → {GROQ_MODEL}"
+    # Step 3: Gemini compares BOTH independent answers and delivers the final call
+    synth_prompt = (
+        f"Firm/Role Context:\n{st.session_state.firm_context}\n\n"
+        f"Recent Q&As:\n{past_context}\n\n"
+        f"Rules:\n{GROUNDING_RULE}\n\n"
+        f"{note_block}"
+        f"Question:\n{question_block}\n\n"
+        f"--- MODEL A (independent) ---\n{model_a_answer}\n\n"
+        f"--- MODEL B (independent, blind) ---\n{model_b_answer}\n\n"
+        "Act as an impartial senior assessor comparing two independent answers. "
+        "Where Model A and Model B disagree, judge which reasoning is actually stronger for "
+        "this role and question type. Explicitly watch for either model hedging toward a weak "
+        "middle-ground option, over-penalizing ambition/initiative, or inventing unstated firm rules.\n\n"
+        "Output concisely:\n"
+        "1. **Key Debate Point** (1-2 sentences on where Model A and B agreed or split, and why the winner holds up better)\n"
+        "2. **Final Best Answer** (ranked 1 to last with exact option letter, short quote, and 1 concise sentence per rank—or a direct answer if not a ranking question)"
+    )
+
+    synth_holder = {"synth": model_a_name}
     try:
         with st.chat_message("assistant"):
-            final_verdict = st.write_stream(stream_groq(groq_prompt)) or ""
+            final_verdict = st.write_stream(
+                stream_synthesis(synth_prompt, synth_holder)
+            ) or ""
+            with st.expander("See both independent model rankings", expanded=False):
+                st.markdown(f"**Model A ({model_a_name}):**\n\n{model_a_answer}")
+                st.markdown(f"**Model B ({GROQ_MODEL}):**\n\n{model_b_answer}")
+            caption_text = (
+                f"Independent: {model_a_name} + {GROQ_MODEL} → Final: {synth_holder['synth']}"
+            )
             st.caption(caption_text)
     except Exception as e:
-        status.update(label="Step 2 failed", state="error", expanded=True)
-        st.error(f"Groq error ({type(e).__name__}): {e}")
+        status.update(label="Step 3 failed", state="error", expanded=True)
+        st.error(f"Synthesis error ({type(e).__name__}): {e}")
         st.stop()
 
     status.update(label="Done", state="complete")
 
-    if has_images:
-        q_summary = (
-            step1_res.split("MODEL A:")[0].strip()
-            if "MODEL A:" in step1_res
-            else "[Image Question]"
-        )
-        history_user = f"{user_text}\n{q_summary}".strip() if user_text else q_summary
-    else:
-        history_user = user_text
+    history_user = (
+        f"{user_text}\n{question_block}".strip()
+        if (has_images and user_text)
+        else (question_block if has_images else user_text)
+    )
 
     st.session_state.messages.append(
         {
@@ -400,6 +487,9 @@ if triggered:
         {
             "role": "assistant",
             "content": final_verdict,
+            "model_a": model_a_answer,
+            "model_a_name": model_a_name,
+            "model_b": model_b_answer,
             "caption": caption_text,
         }
     )
